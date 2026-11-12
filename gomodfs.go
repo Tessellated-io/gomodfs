@@ -482,7 +482,9 @@ func (fs *FS) getZipRoot(ctx context.Context, mv store.ModuleVersion) (mh store.
 	span := fs.Stats.StartSpan("get-zip-root")
 	defer func() { span.End(err) }()
 
-	ctx = context.Background() // TODO(bradfitz): make a singleflight variant that refcounts context lifetime
+	// Preserve fuse context, if it exists, to the context for the singleflight request.
+	// This means singleflight will only have fuse context from a single job, but that's good enough for now
+	ctx = context.WithoutCancel(ctx)
 
 	rooti, err, _ := fs.sf.Do("get-zip-root:"+mv.Module+"@"+mv.Version, func() (any, error) {
 		mh, ok := fs.getZipRootCached(mv)
