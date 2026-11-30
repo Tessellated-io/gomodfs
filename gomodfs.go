@@ -76,6 +76,11 @@ type FS struct {
 	// When set, ErrCacheMiss is returned directly instead of attempting downloads.
 	ReadOnly bool
 
+	// DeniedPrefixNames lists exact basenames of synthetic module-path directories
+	// that return ENOENT on FUSE opendir. Lookup and versioned module contents
+	// are unaffected. An empty list allows all prefix directories to open.
+	DeniedPrefixNames []string
+
 	// FileCacheSize specifies the file cache size to use.
 	// If zero, a default size is used.
 	FileCacheSize int64
