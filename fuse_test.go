@@ -10,6 +10,7 @@ package gomodfs
 import (
 	"flag"
 	"fmt"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -25,6 +26,46 @@ import (
 var debugFUSE = flag.Bool("debug-fuse", false, "verbose FUSE debugging")
 
 var hitNetwork = flag.Bool("run-network-tests", os.Getenv("CI") == "true", "run network tests")
+
+func TestDeniedPrefixNames(t *testing.T) {
+	st := &gitstore.Storage{GitRepo: testGitDir(t)}
+	addStopGitStoreCleanup(t, st)
+	root := &moduleNameNode{fs: &FS{
+		Store:             st,
+		Client:            &http.Client{Transport: testDataTransport{}},
+		DeniedPrefixNames: []string{"go4.org", "fold.go", "libgcc_s.so.1"},
+	}}
+	raw := fs.NewNodeFS(root, &fs.Options{})
+	lookup := func(parent uint64, name string) uint64 {
+		t.Helper()
+		var out fuse.EntryOut
+		if got := raw.Lookup(nil, &fuse.InHeader{NodeId: parent}, name, &out); got != fuse.OK {
+			t.Fatalf("lookup %q: %v", name, got)
+		}
+		return out.NodeId
+	}
+	openDir := func(id uint64, want fuse.Status) {
+		t.Helper()
+		in := &fuse.OpenIn{InHeader: fuse.InHeader{NodeId: id}}
+		if got := raw.OpenDir(nil, in, &fuse.OpenOut{}); got != want {
+			t.Fatalf("opendir: got %v, want %v", got, want)
+		}
+	}
+
+	openDir(fuse.FUSE_ROOT_ID, fuse.OK)
+	owner := lookup(fuse.FUSE_ROOT_ID, "go4.org")
+	openDir(owner, fuse.ENOENT)
+	openDir(lookup(owner, "libgcc_s.so.1"), fuse.ENOENT)
+	openDir(lookup(owner, "libgcc_s.so.10"), fuse.OK)
+
+	// A denied prefix remains traversable on a cold lookup, and a real file
+	// inside the fetched module can have a denied basename.
+	mod := lookup(owner, "mem@v0.0.0-20240501181205-ae6ca9944745")
+	file := lookup(mod, "fold.go")
+	if got := raw.Open(nil, &fuse.OpenIn{InHeader: fuse.InHeader{NodeId: file}}, &fuse.OpenOut{}); got != fuse.OK {
+		t.Fatalf("open fold.go: %v", got)
+	}
+}
 
 func TestFilesystem(t *testing.T) {
 	if !*hitNetwork {

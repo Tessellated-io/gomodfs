@@ -69,6 +69,14 @@ func (s *moduleNameNode) OnAdd(ctx context.Context) {
 
 // Node types should implement some file system operations, eg. Lookup
 var _ = (fs.NodeLookuper)((*moduleNameNode)(nil))
+var _ fs.NodeOpendirer = (*moduleNameNode)(nil)
+
+func (n *moduleNameNode) Opendir(_ context.Context) syscall.Errno {
+	if len(n.paths) > 0 && slices.Contains(n.fs.DeniedPrefixNames, n.paths[len(n.paths)-1]) {
+		return syscall.ENOENT
+	}
+	return 0
+}
 
 func setLongTTL(out *fuse.EntryOut) {
 	out.AttrValid = 86400
