@@ -1,6 +1,6 @@
 module github.com/tailscale/gomodfs
 
-go 1.25.1
+go 1.26.0
 
 require (
 	github.com/bradfitz/parentdeath v0.0.0-20260315043412-764506aeb900
@@ -16,7 +16,7 @@ require (
 	github.com/willscott/go-nfs-client v0.0.0-20251022144359-801f10d98886
 	github.com/winfsp/go-winfsp v1.0.5
 	go4.org/mem v0.0.0-20240501181205-ae6ca9944745
-	golang.org/x/mod v0.26.0
+	golang.org/x/mod v0.43.0
 	golang.org/x/net v0.42.0
 	golang.org/x/sync v0.16.0
 	golang.org/x/sys v0.34.0
