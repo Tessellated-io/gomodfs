@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -117,8 +118,20 @@ func (n *moduleNameNode) Readdir(ctx context.Context) (fs.DirStream, syscall.Err
 	for _, name := range n.fs.knownSubdirs(strings.Join(n.paths, "/")) {
 		ents = append(ents, fuse.DirEntry{Name: name, Mode: fuse.S_IFDIR})
 	}
+
+	if len(n.paths) > 0 && slices.Contains(n.fs.DeniedPrefixNames, n.paths[len(n.paths)-1]) {
+		return syscall.ENOENT
+	}
 	return &dirStream{ents: ents}, 0
 }
+
+// 	func (n *moduleNameNode) Opendir(_ context.Context) syscall.Errno {
+// 	if len(n.paths) > 0 && slices.Contains(n.fs.DeniedPrefixNames, n.paths[len(n.paths)-1]) {
+// 		return syscall.ENOENT
+// 	}
+
+// 	return 0
+// }
 
 func setLongTTL(out *fuse.EntryOut) {
 	out.AttrValid = 86400
@@ -334,12 +347,22 @@ func (n *pathUnderZipRoot) Readdir(ctx context.Context) (fs.DirStream, syscall.E
 	return &dirStream{ents: ents}, 0
 }
 
-// isReadonlyOpenFlags reports whether flags, from a FUSE open request, open
-// a file for reading only. Other flags are allowed, such as O_LARGEFILE, or
-// the kernel's FMODE_EXEC (0x20) when it opens a file to execute it.
+// fmodeExec is __FMODE_EXEC from the Linux kernel (FMODE_EXEC, 1 << 5 in
+// include/linux/fs.h): the flag the kernel sets on the open it performs for
+// execve. It is not an open(2) flag userspace can pass, and it carries no
+// write access.
+const fmodeExec = 0x20
+
+// isReadonlyOpenFlags reports whether an open carries only read-only access.
+// The access mode must be O_RDONLY (0). On Linux the kernel may add
+// O_LARGEFILE, and executing a binary on the mount (a downloaded Go toolchain's
+// bin/go, for example) adds __FMODE_EXEC. Anything else, such as write access,
+// O_CREAT, O_TRUNC or O_APPEND, is refused.
 func isReadonlyOpenFlags(flags uint32) bool {
-	return flags&syscall.O_ACCMODE == syscall.O_RDONLY &&
-		flags&(syscall.O_TRUNC|syscall.O_APPEND|syscall.O_CREAT) == 0
+	if runtime.GOOS == "linux" {
+		flags &^= 0x8000 | fmodeExec
+	}
+	return flags == 0
 }
 
 func (n *pathUnderZipRoot) Open(_ context.Context, flags uint32) (fs.FileHandle, uint32, syscall.Errno) {
