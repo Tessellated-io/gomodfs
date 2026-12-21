@@ -99,6 +99,8 @@ var (
 	_ = (fs.NodeReaddirer)((*moduleNameNode)(nil))
 )
 
+var _ fs.NodeOpendirer = (*moduleNameNode)(nil)
+
 // Readdir lists the directory's known contents.
 //
 // Directories outside of a module's zip contents are unbounded in principle
