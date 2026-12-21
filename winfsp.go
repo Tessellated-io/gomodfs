@@ -16,9 +16,9 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
+	"github.com/tailscale/gomodfs/internal/synthzip"
 	"github.com/winfsp/go-winfsp"
 	"github.com/winfsp/go-winfsp/gofs"
 	"golang.org/x/sys/windows"
@@ -179,13 +179,16 @@ func (pfs *fspFS) Stat(name string) (fi os.FileInfo, retErr error) {
 	}
 	if ext := dp.CacheDownloadFileExt; ext != "" {
 		sp := d.fs.Stats.StartSpan("fsp.Stat-et-" + ext)
-		v, err := d.fs.getMetaFileByExt(ctx, dp.ModVersion, ext)
+		size, err := d.fs.getMetaFileSize(ctx, dp.ModVersion, ext)
 		sp.End(err)
 		if err != nil {
 			log.Printf("Failed to get %s file for %v: %v", dp.CacheDownloadFileExt, dp.ModVersion, err)
-			return nil, syscall.EIO
+			if errors.Is(err, synthzip.ErrTooLarge) {
+				return nil, os.ErrNotExist // see getZipArchive
+			}
+			return nil, windows.STATUS_IO_DEVICE_ERROR
 		}
-		return regFileInfo{name: name, size: int64(len(v))}, nil
+		return regFileInfo{name: name, size: size}, nil
 	}
 
 	if !dp.InZip {
@@ -197,7 +200,8 @@ func (pfs *fspFS) Stat(name string) (fi os.FileInfo, retErr error) {
 
 	mh, err := d.fs.getZipRoot(ctx, dp.ModVersion)
 	if err != nil {
-		return nil, err
+		log.Printf("Failed to get zip root for %v: %v", dp.ModVersion, err)
+		return nil, windows.STATUS_IO_DEVICE_ERROR
 	}
 	spSS := d.fs.Stats.StartSpan("fsp.Stat/Store.Stat")
 	fi, err = d.fs.Store.Stat(ctx, mh, dp.Path)
@@ -208,18 +212,27 @@ func (pfs *fspFS) Stat(name string) (fi os.FileInfo, retErr error) {
 		}
 		log.Printf("Failed to get file %q in zip for %v: %v", dp.Path, dp.ModVersion, err)
 		spSS.End(err)
-		return nil, err
+		return nil, windows.STATUS_IO_DEVICE_ERROR
 	}
 	spSS.End(nil)
 	return fi, nil
 }
 
-var rootDir gofs.File = &dirWithEnts{
-	fi: rootStat,
-	ents: []os.FileInfo{
+// rootDir returns the root directory, listing its well-known files along with
+// the module path directories known so far (see [FS.knownSubdirs]).
+func (pfs *fspFS) rootDir() gofs.File {
+	ents := []os.FileInfo{
 		helloStat,
 		statusStat,
-	},
+		dirFileInfo{baseName: "cache"},
+	}
+	for _, name := range pfs.fs.knownSubdirs("") {
+		ents = append(ents, dirFileInfo{baseName: name})
+	}
+	return &dirWithEnts{
+		fi:   rootStat,
+		ents: ents,
+	}
 }
 
 func (pfs *fspFS) OpenFile(name string, flag int, perm os.FileMode) (retFile gofs.File, retErr error) {
@@ -235,7 +248,7 @@ func (pfs *fspFS) OpenFile(name string, flag int, perm os.FileMode) (retFile gof
 	}
 
 	if name == "" {
-		return rootDir, nil
+		return pfs.rootDir(), nil
 	}
 	if name == "gomodfs hello.txt" {
 		return newFWPFileFromContents(name, []byte(helloMsg)), nil
@@ -277,34 +290,61 @@ func (pfs *fspFS) OpenFile(name string, flag int, perm os.FileMode) (retFile gof
 	}
 	if ext := dp.CacheDownloadFileExt; ext != "" {
 		sp := d.fs.Stats.StartSpan("fsp.OpenFile-ext-" + ext)
+		if ext == "zip" {
+			archive, err := d.fs.getZipArchive(ctx, dp.ModVersion)
+			sp.End(err)
+			if err != nil {
+				log.Printf("Failed to get zip archive for %v: %v", dp.ModVersion, err)
+				if errors.Is(err, synthzip.ErrTooLarge) {
+					return nil, os.ErrNotExist // see getZipArchive
+				}
+				return nil, windows.STATUS_IO_DEVICE_ERROR
+			}
+			return &winFSPRegularFile{
+				fi: regFileInfo{
+					name: base,
+					size: archive.Size(),
+				},
+				ra: archive,
+			}, nil
+		}
 		v, err := d.fs.getMetaFileByExt(ctx, dp.ModVersion, ext)
 		sp.End(err)
 		if err != nil {
 			log.Printf("Failed to get %s file for %v: %v", dp.CacheDownloadFileExt, dp.ModVersion, err)
-			return nil, syscall.EIO
+			return nil, windows.STATUS_IO_DEVICE_ERROR
 		}
 		return newFWPFileFromContents(name, v), nil
 	}
 
 	if !dp.InZip {
 		d.fs.Stats.StartSpan("fsp.OpenFile-not-zip").End(nil)
-		return &emptyDir{fs: d.fs, baseName: base}, nil
+		return newOutsideZipDir(d.fs, name), nil
 	}
 
 	mh, err := d.fs.getZipRoot(ctx, dp.ModVersion)
 	if err != nil {
-		return nil, err
+		log.Printf("Failed to get zip root for %v: %v", dp.ModVersion, err)
+		return nil, windows.STATUS_IO_DEVICE_ERROR
 	}
 	fi, err := d.fs.Store.Stat(ctx, mh, dp.Path)
 	if err != nil {
-		return nil, err
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, os.ErrNotExist
+		}
+		log.Printf("Failed to stat %q in %v: %v", dp.Path, dp.ModVersion, err)
+		return nil, windows.STATUS_IO_DEVICE_ERROR
 	}
 	if fi.IsDir() {
 		spanRD := d.fs.Stats.StartSpan("fsp.OpenFile-Readdir")
 		ents, err := d.fs.Store.Readdir(ctx, mh, dp.Path)
 		spanRD.End(err)
 		if err != nil {
-			return nil, err
+			if errors.Is(err, os.ErrNotExist) {
+				return nil, os.ErrNotExist
+			}
+			log.Printf("Failed to readdir %q in %v: %v", dp.Path, dp.ModVersion, err)
+			return nil, windows.STATUS_IO_DEVICE_ERROR
 		}
 		return wdDir{pathInZip: dp.Path, baseName: base, ents: ents}, nil
 	}
@@ -314,9 +354,13 @@ func (pfs *fspFS) OpenFile(name string, flag int, perm os.FileMode) (retFile gof
 		fi: regFileInfo{name: name, size: fi.Size()},
 		getContents: func() ([]byte, error) {
 			sp := d.fs.Stats.StartSpan("fsp.ReadAt-GetFile")
-			contents, err := d.fs.getFileContents(ctx, dp.ModVersion, mh, dp.Path)
+			contents, err := d.fs.GetFileContents(ctx, dp.ModVersion, mh, dp.Path)
 			sp.End(err)
-			return contents, err
+			if err != nil {
+				log.Printf("Failed to read file %q in %v: %v", dp.Path, dp.ModVersion, err)
+				return nil, windows.STATUS_IO_DEVICE_ERROR
+			}
+			return contents, nil
 		},
 	}, nil
 }
@@ -361,6 +405,9 @@ type winFSPRegularFile struct {
 	// the first ReadAt, and again on later ones until it succeeds.
 	getContents func() ([]byte, error)
 
+	// ra, if non-nil, is used for reads in place of the contents.
+	ra io.ReaderAt
+
 	mu       sync.Mutex
 	contents []byte // the contents, once known
 	haveData bool   // contents is valid
@@ -403,6 +450,16 @@ func (f *winFSPRegularFile) Read(p []byte) (n int, err error) {
 }
 
 func (f *winFSPRegularFile) ReadAt(p []byte, off int64) (n int, err error) {
+	if f.ra != nil {
+		n, err = f.ra.ReadAt(p, off)
+		if err == io.EOF && n > 0 {
+			err = nil
+		}
+		if err != nil && err != io.EOF {
+			return n, windows.STATUS_IO_DEVICE_ERROR
+		}
+		return n, err
+	}
 	contents, err := f.data()
 	if err != nil {
 		return 0, err
