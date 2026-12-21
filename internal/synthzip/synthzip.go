@@ -169,7 +169,7 @@ func (a *Archive) ReadAt(p []byte, off int64) (int, error) {
 	return a.ReadAtWithContext(context.Background(), p, off)
 }
 
-// ReadAt is a context aware read for len(p) bytes starting at byte offset off from the synthetic zip.
+// ReadAtWithContext is a context aware read for len(p) bytes starting at byte offset off from the synthetic zip.
 // It will lazily read file contents if the range overlaps file data regions.
 //
 // Context preservation is useful for clients who make network requests (ex. fuse, nfs) and may want to attach additional data to read
