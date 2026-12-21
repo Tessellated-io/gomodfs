@@ -796,6 +796,10 @@ func (fs *FS) getZipFileContents(ctx context.Context, mv store.ModuleVersion, mh
 		return v, nil
 	}
 
+	// Preserve fuse context, if it exists, to the context for the singleflight request.
+	// This means singleflight will only have fuse context from a single job, but that's good enough for now
+	ctx = context.WithoutCancel(ctx)
+
 	vi, err, _ := fs.sf.Do("zip-file:"+mv.Module+"@"+mv.Version+"/"+path, func() (any, error) {
 		v, err := fs.Store.GetFile(ctx, mh, path)
 		if err != nil {
