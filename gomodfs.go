@@ -16,6 +16,7 @@ import (
 	"io"
 	"iter"
 	"log"
+	"maps"
 	"net"
 	"net/http"
 	"net/netip"
@@ -24,6 +25,7 @@ import (
 	"path"
 	"regexp"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -32,6 +34,7 @@ import (
 	"time"
 
 	"github.com/tailscale/gomodfs/internal/lru"
+	"github.com/tailscale/gomodfs/internal/synthzip"
 	"github.com/tailscale/gomodfs/stats"
 	"github.com/tailscale/gomodfs/store"
 	"golang.org/x/mod/module"
@@ -94,6 +97,17 @@ type FS struct {
 	modVerHash     map[modVerHash]store.ModuleVersion // nil until first used
 	pathHashTarget map[pathHash]handleTarget          // nil until first used
 
+	// knownDirs maps a slash-separated directory path outside of any
+	// module's zip contents (such as "" for the root, "github.com", or
+	// "github.com/dblohm7") to the set of subdirectory names known to exist
+	// within it (such as "wingoes@v0.0.0-20260526185140-fb298caac7ca").
+	// It is derived from the module versions known to the store and is
+	// used to answer directory listings, which would otherwise be empty
+	// because gomodfs can't enumerate every module that exists.
+	// It is nil until first used, and is populated at the same time as
+	// modVerHash and pathHashTarget.
+	knownDirs map[string]map[string]bool
+
 	statusCache *statusMeta
 
 	// handle maps from an NFS handle to the path it corresponds to.
@@ -108,11 +122,31 @@ type FS struct {
 
 	// pathContentsMu guards pathContents.
 	pathContentsMu sync.Mutex
-	// pathContents caches file contents by path, for getFileContents. Its
+	// pathContents caches file contents by path, for GetFileContents. Its
 	// sizes are in bytes, and it's lazily set up with a MaxSize of
 	// GetFileCacheSize.
 	pathContents lru.Cache[pathContentsKey, []byte]
+
+	// zipArchivesMu guards zipArchives and zipFiles.
+	zipArchivesMu sync.Mutex
+	// zipArchives caches synthetic zip archives by module version, so that
+	// each read or stat of a .zip file does not make the archive again.
+	zipArchives lru.Cache[store.ModuleVersion, *synthzip.Archive]
+	// zipFiles caches the contents of files that zip archives read. Its sizes
+	// are in bytes, with a MaxSize of zipFileCacheSize. It is not the
+	// pathContents cache, because NFS has its own cache, and the two caches
+	// together could use twice the configured memory.
+	zipFiles lru.Cache[pathContentsKey, []byte]
 }
+
+// maxZipArchives is the maximum number of archives in FS.zipArchives. An
+// archive holds only file metadata, so it is small.
+const maxZipArchives = 64
+
+// zipFileCacheSize is the MaxSize in bytes of FS.zipFiles. Clients read a zip
+// in chunks, so a file must stay in the cache while it is read. Module files
+// are much smaller than this.
+const zipFileCacheSize = 256 << 20
 
 // pathContentsKey is the key of FS.pathContents.
 type pathContentsKey struct {
@@ -128,16 +162,17 @@ func (fs *FS) GetFileCacheSize() int64 {
 	return cmp.Or(fs.FileCacheSize, defaultFileCacheSize)
 }
 
-// getFileContents returns the contents of the file at path in module
+// GetFileContents returns the contents of the file at path in module
 // version mv, whose handle is mh.
 //
 // Unlike fs.Store.GetFile, it caches the contents, keeping up to
-// GetFileCacheSize bytes, for filesystems that read files by path. (NFS
+// GetFileCacheSize bytes, for servers that read files by path. (NFS
 // caches by handle instead; see getFileContents on NFSHandler.) WinFsp
 // needs it because Windows drops a file's cached data once no process has
 // it open, so without this, each go command that read a file would get it
-// from the store again.
-func (fs *FS) getFileContents(ctx context.Context, mv store.ModuleVersion, mh store.ModHandle, path string) ([]byte, error) {
+// from the store again. The remote store API's handler uses it so that
+// clients reading the same file don't each cost a store read.
+func (fs *FS) GetFileContents(ctx context.Context, mv store.ModuleVersion, mh store.ModHandle, path string) ([]byte, error) {
 	k := pathContentsKey{mv, path}
 	fs.pathContentsMu.Lock()
 	v, ok := fs.pathContents.GetOk(k)
@@ -254,6 +289,9 @@ func (fs *FS) downloadMetaFile(ctx context.Context, mv store.ModuleVersion, ext 
 			}
 			return data, nil
 		}
+		if allNotFoundStatus(errs) {
+			return nil, fmt.Errorf("%w: %w", store.ErrCacheMiss, errors.Join(errs...))
+		}
 		return nil, errors.Join(errs...)
 	})
 	if err != nil {
@@ -297,6 +335,9 @@ func (fs *FS) downloadZip(ctx context.Context, mv store.ModuleVersion) (store.Mo
 		break
 	}
 	if download == nil {
+		if allNotFoundStatus(errs) {
+			return nil, fmt.Errorf("%w: %w", store.ErrCacheMiss, errors.Join(errs...))
+		}
 		return nil, errors.Join(errs...)
 	}
 
@@ -374,6 +415,26 @@ func addToolchainGoMods(files []store.PutFile) []store.PutFile {
 	return files
 }
 
+// removeToolchainGoMods returns entries without the "go.mod" copies that
+// addToolchainGoMods added, so that a zip made from the entries has the
+// same contents (and the same hash) as the original toolchain zip.
+//
+// Toolchain zips do not contain a go.mod beside an _go.mod, so each
+// go.mod beside an _go.mod is a copy.
+func removeToolchainGoMods(entries []store.ZipFileEntry) []store.ZipFileEntry {
+	have := set.Set[string]{}
+	for _, e := range entries {
+		have.Add(e.Path)
+	}
+	return slices.DeleteFunc(entries, func(e store.ZipFileEntry) bool {
+		dir, ok := strings.CutSuffix(e.Path, "go.mod")
+		if !ok || (dir != "" && !strings.HasSuffix(dir, "/")) {
+			return false
+		}
+		return have.Contains(dir + "_go.mod")
+	})
+}
+
 // renamedPutFile is a PutFile with a different path.
 type renamedPutFile struct {
 	store.PutFile
@@ -409,6 +470,41 @@ func (pf putFile) Size() int64                  { return int64(pf.zf.Uncompresse
 func (pf putFile) Open() (io.ReadCloser, error) { return pf.zf.Open() }
 func (pf putFile) Mode() os.FileMode            { return pf.zf.Mode() }
 
+// httpStatusError is returned by netSlurp for non-200 HTTP responses.
+type httpStatusError struct {
+	url        string
+	statusCode int
+	status     string
+}
+
+func (e *httpStatusError) Error() string {
+	return fmt.Sprintf("failed to download %q: %s", e.url, e.status)
+}
+
+// isNotFoundStatus reports whether err wraps an HTTP 404 or 410 status error
+// from an upstream server.
+func isNotFoundStatus(err error) bool {
+	var se *httpStatusError
+	if !errors.As(err, &se) {
+		return false
+	}
+	return se.statusCode == http.StatusNotFound || se.statusCode == http.StatusGone
+}
+
+// allNotFoundStatus reports whether errs is non-empty and every error in it
+// wraps an HTTP 404 or 410 status error.
+func allNotFoundStatus(errs []error) bool {
+	if len(errs) == 0 {
+		return false
+	}
+	for _, err := range errs {
+		if !isNotFoundStatus(err) {
+			return false
+		}
+	}
+	return true
+}
+
 func (fs *FS) netSlurp(ctx0 context.Context, urlStr string) (ret []byte, err error) {
 	ctx, cancel := context.WithTimeout(ctx0, 30*time.Second)
 	defer cancel()
@@ -434,7 +530,11 @@ func (fs *FS) netSlurp(ctx0 context.Context, urlStr string) (ret []byte, err err
 	}
 	defer res.Body.Close()
 	if res.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("failed to download %q: %s", urlStr, res.Status)
+		return nil, &httpStatusError{
+			url:        urlStr,
+			statusCode: res.StatusCode,
+			status:     res.Status,
+		}
 	}
 	return io.ReadAll(res.Body)
 }
@@ -555,7 +655,7 @@ func (fs *FS) GetMetaFileByExt(ctx context.Context, mv store.ModuleVersion, ext 
 	return fs.getMetaFileByExt(ctx, mv, ext)
 }
 
-// ext is one of "mod", "ziphash", "info".
+// ext is one of "mod", "ziphash", "info". For "zip", use getZipArchive.
 func (fs *FS) getMetaFileByExt(ctx context.Context, mv store.ModuleVersion, ext string) ([]byte, error) {
 	switch ext {
 	case "mod":
@@ -591,6 +691,9 @@ func (fs *FS) getMetaFile(ctx context.Context, mv store.ModuleVersion, ext strin
 	}
 	v, err = downloadAndFill(ctx, mv)
 	if err != nil {
+		if errors.Is(err, store.ErrCacheMiss) {
+			return nil, err
+		}
 		log.Printf("failed to download %s for %v: %v", ext, mv, err)
 		return nil, syscall.EIO
 	}
@@ -604,6 +707,118 @@ func (fs *FS) getZiphash(ctx context.Context, mv store.ModuleVersion) (data []by
 		return nil, err
 	}
 	return fs.Store.GetZipHash(ctx, zr)
+}
+
+// getZipArchive returns a synthetic zip archive for the given module version.
+// The archive holds only metadata. Its ReadAt reads file contents only when
+// they are necessary.
+//
+// The archive is cached and shared. Reads from the archive use
+// context.Background, because the archive can outlive ctx.
+//
+// If the module is too large for a ZIP32 archive, the error is
+// synthzip.ErrTooLarge, and the frontends tell clients that the .zip file
+// does not exist. Then "go mod verify" verifies the extracted module
+// directory against the .ziphash, as it does when the .zip file is missing.
+func (fs *FS) getZipArchive(ctx context.Context, mv store.ModuleVersion) (*synthzip.Archive, error) {
+	fs.zipArchivesMu.Lock()
+	a, ok := fs.zipArchives.GetOk(mv)
+	fs.zipArchivesMu.Unlock()
+	if ok {
+		return a, nil
+	}
+
+	ai, err, _ := fs.sf.Do("zip-archive:"+mv.Module+"@"+mv.Version, func() (any, error) {
+		a, err := fs.newZipArchive(context.Background(), mv)
+		if err != nil {
+			return nil, err
+		}
+		fs.zipArchivesMu.Lock()
+		defer fs.zipArchivesMu.Unlock()
+		fs.zipArchives.MaxSize = maxZipArchives
+		fs.zipArchives.Set(mv, a)
+		return a, nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return ai.(*synthzip.Archive), nil
+}
+
+func (fs *FS) newZipArchive(ctx context.Context, mv store.ModuleVersion) (*synthzip.Archive, error) {
+	mh, err := fs.getZipRoot(ctx, mv)
+	if err != nil {
+		return nil, err
+	}
+	entries, err := fs.Store.GetZipFileEntries(ctx, mh)
+	if err != nil {
+		return nil, fmt.Errorf("GetZipFileEntries for %v: %w", mv, err)
+	}
+	if mv.Module == toolchainModule {
+		entries = removeToolchainGoMods(entries)
+	}
+
+	// Module zip files have paths like "module@version/path".
+	prefix := mv.Module + "@" + mv.Version + "/"
+
+	files := make([]synthzip.File, len(entries))
+	for i, e := range entries {
+		files[i] = synthzip.File{
+			Name: prefix + e.Path,
+			Size: e.Size,
+		}
+	}
+
+	return synthzip.New(files, func(name string) ([]byte, error) {
+		// Strip the module@version/ prefix to get the store path.
+		return fs.getZipFileContents(mv, mh, strings.TrimPrefix(name, prefix))
+	})
+}
+
+// getZipFileContents returns the contents of the file at path in module
+// version mv, for reads of the synthetic zip. It caches the contents in
+// fs.zipFiles, so that each chunk of a read does not get the file again.
+func (fs *FS) getZipFileContents(mv store.ModuleVersion, mh store.ModHandle, path string) ([]byte, error) {
+	k := pathContentsKey{mv, path}
+	fs.zipArchivesMu.Lock()
+	v, ok := fs.zipFiles.GetOk(k)
+	fs.zipArchivesMu.Unlock()
+	if ok {
+		return v, nil
+	}
+
+	vi, err, _ := fs.sf.Do("zip-file:"+mv.Module+"@"+mv.Version+"/"+path, func() (any, error) {
+		v, err := fs.Store.GetFile(context.Background(), mh, path)
+		if err != nil {
+			return nil, err
+		}
+		fs.zipArchivesMu.Lock()
+		defer fs.zipArchivesMu.Unlock()
+		if fs.zipFiles.EntrySize == nil {
+			fs.zipFiles.EntrySize = func(_ pathContentsKey, v []byte) int64 { return int64(len(v)) }
+			fs.zipFiles.MaxSize = zipFileCacheSize
+		}
+		fs.zipFiles.Set(k, v)
+		return v, nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return vi.([]byte), nil
+}
+
+// getMetaFileSize returns the size of the metadata file for the given
+// extension. For "zip", it does not read file contents.
+func (fs *FS) getMetaFileSize(ctx context.Context, mv store.ModuleVersion, ext string) (int64, error) {
+	if ext == "zip" {
+		archive, err := fs.getZipArchive(ctx, mv)
+		if err != nil {
+			return 0, err
+		}
+		return archive.Size(), nil
+	}
+	v, err := fs.getMetaFileByExt(ctx, mv, ext)
+	return int64(len(v)), err
 }
 
 func (fs *FS) walkStoreModulePaths(ctx context.Context, mh store.ModHandle) iter.Seq[result.Of[string]] {
@@ -651,6 +866,7 @@ var (
 	cdFileInfo    = mkWellKnownPathHash("info")
 	cdFileMod     = mkWellKnownPathHash("mod")
 	cdFileZiphash = mkWellKnownPathHash("ziphash")
+	cdFileZip     = mkWellKnownPathHash("zip")
 	pathHashTSGo  = mkWellKnownPathHash(wkTSGoExtracted)
 )
 
@@ -685,6 +901,7 @@ func (fs *FS) initHandleMapsLocked() error {
 
 	fs.modVerHash = make(map[modVerHash]store.ModuleVersion)
 	fs.pathHashTarget = make(map[pathHash]handleTarget)
+	fs.knownDirs = make(map[string]map[string]bool)
 
 	for _, mv := range mvs {
 		fs.modVerHash[hashModVersion(mv)] = mv
@@ -739,9 +956,65 @@ func (fs *FS) addModuleVersionPathsLocked(mv store.ModuleVersion) {
 	path, err := modVerZipPrefix(mv)
 	if err == nil {
 		fs.addParentPathsLocked(path)
+		if _, isTSGo := isTSGoModule(mv); !isTSGo {
+			// Make the module's zip root directory show up in directory
+			// listings of its parents, like a real GOMODCACHE that had
+			// downloaded this module. The Tailscale Go toolchain is
+			// excluded: it's not part of the GOMODCACHE layout, and
+			// listing it would make tools that walk the module cache
+			// (such as goimports) descend into an entire GOROOT.
+			fs.addKnownDirLocked(path)
+		}
 	} else {
 		fs.logf("failed to get modVerZipPrefix for %v: %v", mv, err)
 	}
+}
+
+// addKnownDirLocked records that the directory dir (a slash-separated path
+// such as "github.com/dblohm7/wingoes@v0.0.0-20260526185140-fb298caac7ca")
+// exists, adding it and each of its parents to their parent's set of
+// known subdirectories.
+//
+// fs.mu must be held and fs.knownDirs must be initialized.
+func (fs *FS) addKnownDirLocked(dir string) {
+	for dir != "" && dir != "." {
+		parent := path.Dir(dir)
+		if parent == "." {
+			parent = ""
+		}
+		children, ok := fs.knownDirs[parent]
+		if !ok {
+			children = make(map[string]bool)
+			fs.knownDirs[parent] = children
+		}
+		base := path.Base(dir)
+		if children[base] {
+			// If this directory is already known, so are all its parents.
+			return
+		}
+		children[base] = true
+		dir = parent
+	}
+}
+
+// knownSubdirs returns the sorted names of the subdirectories known to exist
+// within the directory dir, a slash-separated path relative to the filesystem
+// root, where "" means the root itself.
+//
+// Only directories outside of any module's zip contents (such as "github.com"
+// or "github.com/dblohm7") have known subdirectories, and only for module
+// versions that are in the store or have been fetched by this process. A
+// caller looking up a specific module version that's not listed can still
+// find it; the listing is just what a real GOMODCACHE would show after
+// downloading those modules.
+func (fs *FS) knownSubdirs(dir string) []string {
+	fs.mu.Lock()
+	defer fs.mu.Unlock()
+	if err := fs.initHandleMapsLocked(); err != nil {
+		fs.logf("initHandleMapsLocked error: %v", err)
+		return nil
+	}
+	return slices.Sorted(maps.Keys(fs.knownDirs[dir]))
 }
 
 func (fs *FS) addParentPathsLocked(s string) {
@@ -832,6 +1105,11 @@ func (f *FS) StatusJSON() []byte {
 // A nil value is equivalent to the zero value.
 type MountOpts struct {
 	Debug bool // if true, enables debug logging
+
+	// AllowOther, for FUSE mounts, is whether users other than the one
+	// that mounted the filesystem may access it. Unless the mounting user
+	// is root, it requires "user_allow_other" in /etc/fuse.conf.
+	AllowOther bool
 }
 
 type MountRunner interface {

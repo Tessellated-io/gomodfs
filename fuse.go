@@ -7,20 +7,22 @@ package gomodfs
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"log"
-	"math"
 	"os"
 	"path/filepath"
 	"regexp"
-	"runtime"
 	"slices"
 	"strings"
 	"sync"
 	"syscall"
+	"time"
 
 	"github.com/hanwen/go-fuse/v2/fs"
 	"github.com/hanwen/go-fuse/v2/fuse"
+	"github.com/tailscale/gomodfs/internal/synthzip"
 	"github.com/tailscale/gomodfs/store"
 	"golang.org/x/mod/module"
 )
@@ -33,12 +35,36 @@ func (f *FS) MountFUSE(mntPoint string, opt *MountOpts) (MountRunner, error) {
 		opt = &MountOpts{}
 	}
 
+	// The tree is immutable, so let the kernel cache entries and
+	// attributes for a long time. These are defaults for nodes that don't
+	// set their own (such as the root and the directories above module
+	// zip roots); go-fuse doesn't override nonzero per-node timeouts, such
+	// as the status file's short one.
+	//
+	// Negative entries are cached for a long time too, which saves a
+	// round trip for each of the many paths that cmd/go probes for and
+	// that don't exist. That's safe because lookups return ENOENT only
+	// for names that can never exist (see the tests in fuse_test.go).
+	// Lookups that fail for reasons that might be transient, such as a
+	// failure to fetch a module version, must return EIO instead, which
+	// the kernel doesn't cache.
+	longTimeout := 24 * time.Hour
 	fsOpts := &fs.Options{
+		EntryTimeout:    &longTimeout,
+		AttrTimeout:     &longTimeout,
+		NegativeTimeout: &longTimeout,
 		MountOptions: fuse.MountOptions{
 			Debug:         opt.Debug,
+			AllowOther:    opt.AllowOther,
 			FsName:        "gomodfs",
 			DisableXAttrs: true,
 			Options:       []string{"ro"},
+
+			// As root, mount with mount(2) rather than the fusermount
+			// helper, which minimal systems such as CI VM images may
+			// not have. go-fuse falls back to fusermount if that fails.
+			// Only Linux and FreeBSD support it; elsewhere it's ignored.
+			DirectMount: os.Geteuid() == 0,
 		},
 	}
 
@@ -68,7 +94,31 @@ func (s *moduleNameNode) OnAdd(ctx context.Context) {
 }
 
 // Node types should implement some file system operations, eg. Lookup
-var _ = (fs.NodeLookuper)((*moduleNameNode)(nil))
+var (
+	_ = (fs.NodeLookuper)((*moduleNameNode)(nil))
+	_ = (fs.NodeReaddirer)((*moduleNameNode)(nil))
+)
+
+// Readdir lists the directory's known contents.
+//
+// Directories outside of a module's zip contents are unbounded in principle
+// (Lookup accepts any module path), so the listing contains only the module
+// versions known so far (see [FS.knownSubdirs]), matching what a real
+// GOMODCACHE would contain after downloading those modules. Tools such as
+// goimports walk the module cache and would otherwise see an empty tree.
+func (n *moduleNameNode) Readdir(ctx context.Context) (fs.DirStream, syscall.Errno) {
+	var ents []fuse.DirEntry
+	if len(n.paths) == 0 {
+		ents = append(ents,
+			fuse.DirEntry{Name: "cache", Mode: fuse.S_IFDIR},
+			fuse.DirEntry{Name: statusFile, Mode: fuse.S_IFREG},
+		)
+	}
+	for _, name := range n.fs.knownSubdirs(strings.Join(n.paths, "/")) {
+		ents = append(ents, fuse.DirEntry{Name: name, Mode: fuse.S_IFDIR})
+	}
+	return &dirStream{ents: ents}, 0
+}
 
 func setLongTTL(out *fuse.EntryOut) {
 	out.AttrValid = 86400
@@ -77,6 +127,12 @@ func setLongTTL(out *fuse.EntryOut) {
 
 func (n *moduleNameNode) Lookup(ctx context.Context, name string, out *fuse.EntryOut) (*fs.Inode, syscall.Errno) {
 	ctx = maybeIgnoreIgnoreContext(ctx)
+
+	if strings.HasPrefix(name, ".") && !(len(n.paths) == 0 && name == statusFile) {
+		// Dot files (.git, .DS_Store, etc) may exist inside a module's
+		// zip, but never above one. See parsePath.
+		return nil, syscall.ENOENT
+	}
 
 	setLongTTL(out)
 	if len(n.paths) == 0 {
@@ -123,23 +179,16 @@ func (n *moduleNameNode) Lookup(ctx context.Context, name string, out *fuse.Entr
 		} else {
 			escName = finalFrag
 		}
-		modName, err := module.UnescapePath(escName)
-		if err != nil {
-			log.Printf("Failed to unescape module name %q: %v", escName, err)
-			return nil, syscall.EIO
-		}
-		ver, err := module.UnescapeVersion(escVer)
-		if err != nil {
-			log.Printf("Failed to unescape version %q: %v", escVer, err)
-			return nil, syscall.EIO
-		}
-		mv := store.ModuleVersion{
-			Module:  modName,
-			Version: ver,
+		mv, ok := parseModVersion(escName, escVer)
+		if !ok {
+			if n.fs.Verbose {
+				log.Printf("Lookup of invalid module version %q@%q", escName, escVer)
+			}
+			return nil, syscall.ENOENT
 		}
 		root, err := n.fs.getZipRoot(ctx, mv)
 		if err != nil {
-			log.Printf("Failed to get ziproot handle for module %q: %v", modName, err)
+			log.Printf("Failed to get ziproot handle for %v: %v", mv, err)
 			return nil, syscall.EIO
 		}
 		return n.NewInode(ctx, &pathUnderZipRoot{
@@ -170,11 +219,9 @@ type pathUnderZipRoot struct {
 	size int64       // for regular files; -1 if unknown (will require extra fetches)
 	path string      // empty for root, else "dir" or "dir/subdir"; no trailing slash
 
-	mu              sync.Mutex
-	haveFileContent bool // whether fileContent is valid
-	fileContent     []byte
-	ents            []*store.Dirent
-	ent             map[string]*store.Dirent // non-nil once ents is initialized
+	mu   sync.Mutex
+	ents []*store.Dirent
+	ent  map[string]*store.Dirent // non-nil once ents is initialized
 }
 
 var (
@@ -287,15 +334,12 @@ func (n *pathUnderZipRoot) Readdir(ctx context.Context) (fs.DirStream, syscall.E
 	return &dirStream{ents: ents}, 0
 }
 
+// isReadonlyOpenFlags reports whether flags, from a FUSE open request, open
+// a file for reading only. Other flags are allowed, such as O_LARGEFILE, or
+// the kernel's FMODE_EXEC (0x20) when it opens a file to execute it.
 func isReadonlyOpenFlags(flags uint32) bool {
-	if flags == 0 {
-		return true
-	}
-	if runtime.GOOS == "linux" && flags == 0x8000 {
-		// Permit O_LARGEFILE on Linux.
-		return true
-	}
-	return false
+	return flags&syscall.O_ACCMODE == syscall.O_RDONLY &&
+		flags&(syscall.O_TRUNC|syscall.O_APPEND|syscall.O_CREAT) == 0
 }
 
 func (n *pathUnderZipRoot) Open(_ context.Context, flags uint32) (fs.FileHandle, uint32, syscall.Errno) {
@@ -333,43 +377,32 @@ func (n *pathUnderZipRoot) Read(ctx context.Context, h fs.FileHandle, dest []byt
 		return nil, syscall.EISDIR
 	}
 
-	n.mu.Lock()
-	defer n.mu.Unlock()
-
 	span := n.fs.Stats.StartSpan("pathUnderZipRoot-Read")
-	defer span.End(nil) // TODO: track errors for stats?
 
-	if !n.haveFileContent {
-		var err error
-		span := n.fs.Stats.StartSpan("GetFile")
-		n.fileContent, err = n.fs.Store.GetFile(ctx, n.root, n.path)
-		span.End(err)
-		if err != nil {
-			if ctx.Err() == nil {
-				log.Printf("GetFile(%v, %q) failed: %v", n.mv, n.path, err)
-			}
-			return nil, syscall.EIO
+	// Read through the FS's bounded file contents cache rather than
+	// keeping a copy per inode, which would hold memory until the kernel
+	// forgets the inode, without regard to FileCacheSize. The kernel's
+	// page cache (see FOPEN_KEEP_CACHE in Open) serves most repeat reads
+	// without calling Read at all.
+	contents, err := n.fs.GetFileContents(ctx, n.mv, n.root, n.path)
+	span.End(err)
+	if err != nil {
+		if ctx.Err() == nil {
+			log.Printf("GetFileContents(%v, %q) failed: %v", n.mv, n.path, err)
 		}
-		n.haveFileContent = true
+		return nil, syscall.EIO
 	}
+	return readAtBytes(contents, dest, off), 0
+}
 
-	if off > math.MaxInt {
-		// TODO: care about 32-bit machines? not today. but 2GB source files
-		// seem unlikely.
-		log.Printf("Read called with off %d, which is too large", off)
-		return nil, syscall.EINVAL
+// readAtBytes returns the read result for reading up to len(dest) bytes
+// of b at offset off. Reads at or past the end of b return no data.
+func readAtBytes(b, dest []byte, off int64) fuse.ReadResult {
+	if off < 0 || off >= int64(len(b)) {
+		return fuse.ReadResultData(nil)
 	}
-
-	end := int(off) + len(dest)
-	if end < int(off) {
-		log.Printf("Read called with off %d, which is too large", off)
-		return nil, syscall.EINVAL
-	}
-
-	if end > len(n.fileContent) {
-		end = len(n.fileContent)
-	}
-	return fuse.ReadResultData(n.fileContent[int(off):end]), 0
+	end := min(off+int64(len(dest)), int64(len(b)))
+	return fuse.ReadResultData(b[off:end])
 }
 
 type memFile struct {
@@ -385,11 +418,7 @@ var (
 )
 
 func (f *memFile) Read(_ context.Context, h fs.FileHandle, dest []byte, off int64) (fuse.ReadResult, syscall.Errno) {
-	end := int(off) + len(dest)
-	if end > len(f.contents) {
-		end = len(f.contents)
-	}
-	return fuse.ReadResultData(f.contents[off:end]), 0
+	return readAtBytes(f.contents, dest, off), 0
 }
 
 func (f *memFile) Open(_ context.Context, flags uint32) (fs.FileHandle, uint32, syscall.Errno) {
@@ -404,6 +433,51 @@ func (f *memFile) Getattr(_ context.Context, h fs.FileHandle, out *fuse.AttrOut)
 	out.AttrValid = 86400 * 90 // valid forever; 90 days will do
 	out.Mode = fuse.S_IFREG | (f.mode & 0o777)
 	out.Size = uint64(len(f.contents))
+	return 0
+}
+
+// zipFile is a synthetic module .zip file. It reads file contents only
+// when a read needs them.
+type zipFile struct {
+	fs.Inode
+	fs   *FS
+	mv   store.ModuleVersion
+	size int64
+}
+
+var (
+	_ = (fs.NodeOpener)((*zipFile)(nil))
+	_ = (fs.NodeReader)((*zipFile)(nil))
+	_ = (fs.NodeGetattrer)((*zipFile)(nil))
+)
+
+func (f *zipFile) Read(ctx context.Context, h fs.FileHandle, dest []byte, off int64) (fuse.ReadResult, syscall.Errno) {
+	ctx = maybeIgnoreIgnoreContext(ctx)
+	archive, err := f.fs.getZipArchive(ctx, f.mv)
+	if err != nil {
+		log.Printf("Failed to get zip archive for %v: %v", f.mv, err)
+		return nil, syscall.EIO
+	}
+	n, err := archive.ReadAt(dest, off)
+	if err != nil && err != io.EOF {
+		log.Printf("zip ReadAt: %v", err)
+		return nil, syscall.EIO
+	}
+	return fuse.ReadResultData(dest[:n]), 0
+}
+
+func (f *zipFile) Open(_ context.Context, flags uint32) (fs.FileHandle, uint32, syscall.Errno) {
+	if !isReadonlyOpenFlags(flags) {
+		log.Printf("non-readonly open with flags %x", flags)
+		return nil, 0, syscall.EINVAL
+	}
+	return nil, fuse.FOPEN_KEEP_CACHE, 0
+}
+
+func (f *zipFile) Getattr(_ context.Context, h fs.FileHandle, out *fuse.AttrOut) syscall.Errno {
+	out.AttrValid = 86400 * 90 // valid forever; 90 days will do
+	out.Mode = fuse.S_IFREG | 0644
+	out.Size = uint64(f.size)
 	return 0
 }
 
@@ -489,11 +563,15 @@ func (n *cacheDownloadNode) Lookup(ctx context.Context, name string, out *fuse.E
 		return n.lookupUnderModule(ctx, name, out)
 	}
 
+	if strings.HasPrefix(name, ".") {
+		// Dot files never exist under cache/download. See parsePath.
+		return nil, syscall.ENOENT
+	}
+
 	if name == "@v" {
 		unescaped, err := module.UnescapePath(strings.Join(n.segs, "/"))
 		if err != nil {
-			log.Printf("Failed to unescape module name %q: %v", n.segs, err)
-			return nil, syscall.EIO
+			return nil, syscall.ENOENT
 		}
 		in := n.NewInode(ctx, &cacheDownloadNode{
 			fs:     n.fs,
@@ -529,8 +607,8 @@ func (n *cacheDownloadNode) lookupUnderModule(ctx context.Context, name string, 
 
 	dotExt := filepath.Ext(name)
 	switch dotExt {
-	case ".info", ".mod", ".ziphash":
-		ext := dotExt[1:] // "info", "mod", "ziphash"
+	case ".info", ".mod", ".ziphash", ".zip":
+		ext := dotExt[1:] // "info", "mod", "ziphash", "zip"
 
 		sp := n.fs.Stats.StartSpan("get-metafile-" + ext)
 		defer func() {
@@ -541,10 +619,34 @@ func (n *cacheDownloadNode) lookupUnderModule(ctx context.Context, name string, 
 			}
 		}()
 
-		version := strings.TrimSuffix(name, dotExt) // "v0.0.0-20240501181205-ae6ca9944745"
+		escVer := strings.TrimSuffix(name, dotExt) // "v0.0.0-20240501181205-ae6ca9944745"
+		version, err := module.UnescapeVersion(escVer)
+		if err != nil {
+			return nil, syscall.ENOENT
+		}
 		mv := store.ModuleVersion{
 			Module:  n.module,
 			Version: version,
+		}
+
+		if ext == "zip" {
+			archive, err := n.fs.getZipArchive(ctx, mv)
+			if err != nil {
+				log.Printf("Failed to get zip archive for %v: %v", mv, err)
+				if errors.Is(err, synthzip.ErrTooLarge) {
+					return nil, syscall.ENOENT // see getZipArchive
+				}
+				return nil, syscall.EIO
+			}
+			out.Size = uint64(archive.Size())
+			in := n.NewInode(ctx, &zipFile{
+				fs:   n.fs,
+				mv:   mv,
+				size: archive.Size(),
+			}, fs.StableAttr{
+				Mode: fuse.S_IFREG | 0644,
+			})
+			return in, 0
 		}
 
 		v, err := n.fs.getMetaFileByExt(ctx, mv, ext)
@@ -576,8 +678,12 @@ func (n *cacheDownloadNode) lookupUnderModule(ctx context.Context, name string, 
 		return nil, syscall.ENOENT
 	}
 
-	log.Printf("TODO: unhandled lookup(%q) in module %q", name, n.module)
-	return nil, syscall.EIO
+	// Anything else (such as the "list" file, or lock files) doesn't
+	// exist. See parsePath.
+	if n.fs.Verbose {
+		log.Printf("Lookup(%q) in %q/@v: not found", name, n.module)
+	}
+	return nil, syscall.ENOENT
 }
 
 type statusFileNode struct {
@@ -599,11 +705,7 @@ func (f *statusFileNode) Read(_ context.Context, h fs.FileHandle, dest []byte, o
 		log.Printf("statusFile.Getattr called with non-statusFH handle %T", h)
 		return fuse.ReadResultData(nil), syscall.EIO
 	}
-	end := int(off) + len(dest)
-	if end > len(fh.json) {
-		end = len(fh.json)
-	}
-	return fuse.ReadResultData(fh.json[off:end]), 0
+	return readAtBytes(fh.json, dest, off), 0
 }
 
 func (f *statusFileNode) Getattr(_ context.Context, h fs.FileHandle, out *fuse.AttrOut) syscall.Errno {
@@ -644,6 +746,8 @@ var _ = (fs.NodeLookuper)((*tsgoRoot)(nil))
 var tsgoRootLookupRx = regexp.MustCompile(`^([a-f0-9]{40})(\.extracted)?$`)
 
 func (n *tsgoRoot) Lookup(ctx context.Context, name string, out *fuse.EntryOut) (*fs.Inode, syscall.Errno) {
+	ctx = maybeIgnoreIgnoreContext(ctx)
+
 	m := tsgoRootLookupRx.FindStringSubmatch(name)
 	if m == nil {
 		return nil, syscall.ENOENT
@@ -660,8 +764,10 @@ func (n *tsgoRoot) Lookup(ctx context.Context, name string, out *fuse.EntryOut) 
 	setLongTTL(out)
 
 	if wantExtractedFile {
+		contents := tsgoExtractedFileContents(hash)
+		out.Size = uint64(len(contents))
 		in := n.NewInode(ctx, &memFile{
-			contents: tsgoExtractedFileContents(hash),
+			contents: contents,
 			mode:     0644,
 		}, fs.StableAttr{
 			Mode: fuse.S_IFREG | 0644,

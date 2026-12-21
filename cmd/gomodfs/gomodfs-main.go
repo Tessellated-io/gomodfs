@@ -35,11 +35,8 @@ var (
 	flagNFS        = flag.String("nfs", "", "if set, listen on this port for NFS requests")
 	flagMountPoint = flag.String("mount", "", "if set, mount the filesystem at this path")
 	flagMemLimitMB = flag.Int64("mem-limit-mb", 0, "how many megabytes (MiB) of memory gomodfs can use to store file contents in memory; 0 means to use a default")
-	portmapper     = flag.Bool("portmapper", false, "if set, run rpcbind portmapper on TCP+UDP port 111 (needed for Windows NFS clients). For NFS mode only")
 	flagWinFSP     = flag.Bool("winfsp", false, "if set, use WinFSP on Windows")
-
-	// TODO: ideally auto-detect and remove this flag.
-	flagNFSForWindows = flag.Bool("nfs-for-windows-clients", runtime.GOOS == "windows", "if set, alter NFS server behavior for Windows clients (TODO: ideally auto-detect and remove this flag)")
+	flagAllowOther = flag.Bool("fuse-allow-other", os.Geteuid() == 0, "for FUSE mounts, let users other than the mounting user access the filesystem; unless root, it requires user_allow_other in /etc/fuse.conf")
 
 	flagRemoteStore   = flag.String("remote-store", "", "if set, use a remote HTTP store at this URL instead of local git store")
 	flagServeStoreAPI = flag.String("serve-store-api", "", "if set, serve the store API on this address (e.g. :8090)")
@@ -114,12 +111,6 @@ func main() {
 		}
 	}
 
-	if *portmapper {
-		if err := startPortmapper(); err != nil {
-			log.Fatalf("Failed to start portmapper: %v", err)
-		}
-	}
-
 	nfsHandler := mfs.NFSHandler()
 
 	if *debugListen != "" {
@@ -182,8 +173,7 @@ func main() {
 			log.Printf("To mount:\n\t mount -o port=%d,mountport=%d,vers=3,tcp,locallocks,soft -r -t nfs localhost:/ $HOME/mnt-gomodfs", port, port)
 		}
 		nfsSrv := &nfs.Server{
-			Handler:           nfsHandler,
-			ForWindowsClients: *flagNFSForWindows,
+			Handler: nfsHandler,
 		}
 		go nfsSrv.Serve(ln)
 	}
@@ -209,7 +199,8 @@ func main() {
 		err = mfs.MountNFS(mntDir, nfsListenAddr)
 	} else {
 		mount, err = mfs.MountFUSE(mntDir, &gomodfs.MountOpts{
-			Debug: *verbose,
+			Debug:      *verbose,
+			AllowOther: *flagAllowOther,
 		})
 	}
 	if err != nil {

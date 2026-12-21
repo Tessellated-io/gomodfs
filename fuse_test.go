@@ -8,21 +8,41 @@
 package gomodfs
 
 import (
+	"bytes"
+	"errors"
 	"flag"
 	"fmt"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
+	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/hanwen/go-fuse/v2/fs"
 	"github.com/hanwen/go-fuse/v2/fuse"
+	"github.com/tailscale/gomodfs/store"
 	"github.com/tailscale/gomodfs/store/gitstore"
 )
 
 var debugFUSE = flag.Bool("debug-fuse", false, "verbose FUSE debugging")
+
+// runFUSETests is whether to run the tests that mount FUSE filesystems. They
+// only run by default on Linux: on macOS, mounting needs macFUSE, which
+// GitHub's runners don't have and which can prompt on developer machines.
+var runFUSETests = flag.Bool("run-fuse-tests", runtime.GOOS == "linux" || os.Getenv("RUN_FUSE_TESTS") == "1", "whether to run the FUSE tests; the default is true on Linux or with RUN_FUSE_TESTS=1")
+
+// skipUnlessFUSETests skips t unless runFUSETests is set.
+func skipUnlessFUSETests(t *testing.T) {
+	t.Helper()
+	if !*runFUSETests {
+		t.Skip("skipping FUSE test; set --run-fuse-tests or RUN_FUSE_TESTS=1 to run it")
+	}
+}
 
 var hitNetwork = flag.Bool("run-network-tests", os.Getenv("CI") == "true", "run network tests")
 
@@ -65,6 +85,25 @@ func TestFilesystem(t *testing.T) {
 		}
 	}
 
+	dirContains := func(dir string, wantNames ...string) checker {
+		return func(t testEnv) error {
+			ents, err := os.ReadDir(filepath.Join(t.mnt, dir))
+			if err != nil {
+				return err
+			}
+			var got []string
+			for _, ent := range ents {
+				got = append(got, ent.Name())
+			}
+			for _, want := range wantNames {
+				if !slices.Contains(got, want) {
+					return fmt.Errorf("directory %q is missing entry %q; got %v", dir, want, got)
+				}
+			}
+			return nil
+		}
+	}
+
 	tests := []struct {
 		name   string
 		checks []checker
@@ -93,6 +132,21 @@ func TestFilesystem(t *testing.T) {
 					"cache/download/go4.org/mem/@v/v0.0.0-20240501181205-ae6ca9944745.mod",
 					"module go4.org/mem\n\ngo 1.14\n",
 				),
+			},
+		},
+		{
+			// Tools such as goimports walk the GOMODCACHE tree looking for
+			// packages, so directories above a module's zip root must list
+			// the modules known so far.
+			name: "readdir-lists-known-modules",
+			checks: []checker{
+				dirContains("", "cache"),
+				fileSize(
+					"go4.org/mem@v0.0.0-20240501181205-ae6ca9944745/mem.go",
+					12195,
+				),
+				dirContains("", "cache", "go4.org"),
+				dirContains("go4.org", "mem@v0.0.0-20240501181205-ae6ca9944745"),
 			},
 		},
 		{
@@ -150,6 +204,7 @@ func TestFilesystem(t *testing.T) {
 				Verbose: true,
 			}
 
+			skipUnlessFUSETests(t)
 			root := &moduleNameNode{
 				fs: mfs,
 			}
@@ -189,5 +244,255 @@ func TestFilesystem(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// mountTestFUSE mounts mfs with FUSE in a new temporary directory, which it
+// returns. It unmounts at the end of the test. It skips the test if FUSE
+// isn't available.
+func mountTestFUSE(t *testing.T, mfs *FS) string {
+	t.Helper()
+	skipUnlessFUSETests(t)
+	if _, err := os.Stat("/dev/fuse"); err != nil && runtime.GOOS == "linux" {
+		t.Skipf("no FUSE: %v", err)
+	}
+	mnt := t.TempDir()
+	mr, err := mfs.MountFUSE(mnt, &MountOpts{Debug: *debugFUSE})
+	if err != nil {
+		if runtime.GOOS != "linux" {
+			t.Skipf("FUSE mount failed: %v", err)
+		}
+		t.Fatalf("MountFUSE: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := mr.Unmount(); err != nil {
+			t.Errorf("Unmount: %v", err)
+		}
+	})
+	return mnt
+}
+
+// newOfflineTestFS returns an FS backed by a new git store that downloads
+// modules from testdata, using testDataTransport.
+func newOfflineTestFS(t *testing.T) *FS {
+	t.Helper()
+	st := &gitstore.Storage{GitRepo: testGitDir(t)}
+	addStopGitStoreCleanup(t, st)
+	return &FS{
+		Store:  st,
+		Client: &http.Client{Transport: testDataTransport{}},
+		Logf:   t.Logf,
+	}
+}
+
+func TestIsReadonlyOpenFlags(t *testing.T) {
+	const (
+		oLargefile = 0x8000 // O_LARGEFILE on Linux amd64, in FUSE open requests
+		fmodeExec  = 0x20   // the kernel's FMODE_EXEC, when it opens a file to exec
+	)
+	tests := []struct {
+		name  string
+		flags uint32
+		want  bool
+	}{
+		{"rdonly", syscall.O_RDONLY, true},
+		{"largefile", oLargefile, true},
+		{"exec", oLargefile | fmodeExec, true},
+		{"nonblock", syscall.O_NONBLOCK, true},
+		{"wronly", syscall.O_WRONLY, false},
+		{"rdwr", syscall.O_RDWR, false},
+		{"trunc", syscall.O_TRUNC, false},
+		{"append", syscall.O_APPEND, false},
+		{"creat", syscall.O_CREAT, false},
+	}
+	for _, tt := range tests {
+		if got := isReadonlyOpenFlags(tt.flags); got != tt.want {
+			t.Errorf("%s: isReadonlyOpenFlags(%#x) = %v; want %v", tt.name, tt.flags, got, tt.want)
+		}
+	}
+}
+
+// TestFUSENotExist tests lookups that return ENOENT. Each must be of a name
+// that can never exist, since the kernel caches ENOENT results (see
+// NegativeTimeout in MountFUSE).
+func TestFUSENotExist(t *testing.T) {
+	mnt := mountTestFUSE(t, newOfflineTestFS(t))
+
+	const mem = "go4.org/mem@v0.0.0-20240501181205-ae6ca9944745"
+	const memDL = "cache/download/go4.org/mem/@v/"
+	if _, err := os.Stat(filepath.Join(mnt, mem, "mem.go")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(mnt, memDL, "v0.0.0-20240501181205-ae6ca9944745.mod")); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, name := range []string{
+		".git",
+		"go4.org/.DS_Store",
+		"github.com/Upper@v1.0.0", // unescaped uppercase is invalid
+		"github.com/foo@v1.0.0-!", // invalid version escape
+		mem + "/no-such-file.go",
+		"cache/.lock",
+		"cache/download/.DS_Store",
+		"cache/download/github.com/Upper/@v/v1.0.0.mod",
+		memDL + "list",
+		memDL + "v0.0.0-20240501181205-ae6ca9944745.lock",
+		memDL + "v0.0.0-20240501181205-ae6ca9944745.zip.partial",
+		memDL + "v0.0.0-!.mod", // invalid version escape
+	} {
+		_, err := os.Stat(filepath.Join(mnt, name))
+		if !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("Stat(%q) = %v; want ENOENT", name, err)
+		}
+	}
+}
+
+func TestReadAtBytes(t *testing.T) {
+	b := []byte("hello")
+	tests := []struct {
+		off  int64
+		n    int
+		want string
+	}{
+		{0, 5, "hello"},
+		{0, 10, "hello"},
+		{1, 2, "el"},
+		{4, 10, "o"},
+		{5, 10, ""},
+		{6, 10, ""},
+		{1 << 62, 10, ""},
+		{-1, 10, ""},
+	}
+	for _, tt := range tests {
+		res := readAtBytes(b, make([]byte, tt.n), tt.off)
+		got, st := res.Bytes(nil)
+		if st != fuse.OK {
+			t.Fatalf("Bytes status = %v", st)
+		}
+		if string(got) != tt.want {
+			t.Errorf("readAtBytes(off=%d, n=%d) = %q; want %q", tt.off, tt.n, got, tt.want)
+		}
+	}
+}
+
+// TestFUSEReadUsesFileCache tests that FUSE reads go through the FS's
+// file contents cache, which is bounded by FileCacheSize, rather than
+// each inode keeping its own copy.
+func TestFUSEReadUsesFileCache(t *testing.T) {
+	mfs := newOfflineTestFS(t)
+	cs := &getFileCountingStore{Store: mfs.Store}
+	mfs.Store = cs
+	mnt := mountTestFUSE(t, mfs)
+
+	const mem = "go4.org/mem@v0.0.0-20240501181205-ae6ca9944745"
+	got, err := os.ReadFile(filepath.Join(mnt, mem, "fold.go"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := cs.getFiles.Load(); n != 1 {
+		t.Errorf("store GetFile calls after FUSE read = %d; want 1", n)
+	}
+
+	mv := store.ModuleVersion{Module: "go4.org/mem", Version: "v0.0.0-20240501181205-ae6ca9944745"}
+	mh, err := mfs.getZipRoot(t.Context(), mv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cached, err := mfs.GetFileContents(t.Context(), mv, mh, "fold.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(cached, got) {
+		t.Errorf("GetFileContents and FUSE read differ")
+	}
+	if n := cs.getFiles.Load(); n != 1 {
+		t.Errorf("store GetFile calls after GetFileContents = %d; want 1 (cache hit)", n)
+	}
+}
+
+// failingTransport is an http.RoundTripper that fails all requests while
+// down is set and otherwise uses testDataTransport.
+type failingTransport struct {
+	down atomic.Bool
+}
+
+func (t *failingTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	if t.down.Load() {
+		return nil, errors.New("network is down")
+	}
+	return testDataTransport{}.RoundTrip(r)
+}
+
+// TestFUSEFailedLookupNotCached tests that the kernel doesn't cache a
+// failed lookup of a module version, so that it's retried later. The
+// kernel caches ENOENT results (see NegativeTimeout in MountFUSE), so a
+// lookup that fails for a reason that might be transient must not return
+// ENOENT.
+func TestFUSEFailedLookupNotCached(t *testing.T) {
+	mfs := newOfflineTestFS(t)
+	tr := &failingTransport{}
+	tr.down.Store(true)
+	mfs.Client = &http.Client{Transport: tr}
+	mnt := mountTestFUSE(t, mfs)
+
+	for _, name := range []string{
+		"go4.org/mem@v0.0.0-20240501181205-ae6ca9944745/mem.go",
+		"cache/download/go4.org/mem/@v/v0.0.0-20240501181205-ae6ca9944745.mod",
+	} {
+		p := filepath.Join(mnt, name)
+		tr.down.Store(true)
+		_, err := os.Stat(p)
+		if err == nil {
+			t.Fatalf("Stat(%q) with network down succeeded", name)
+		}
+		if errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("Stat(%q) with network down = %v; want an error other than ENOENT", name, err)
+		}
+		tr.down.Store(false)
+		if _, err := os.Stat(p); err != nil {
+			t.Errorf("Stat(%q) after network back: %v", name, err)
+		}
+	}
+}
+
+// TestFUSETSGo tests reading the synthetic Tailscale Go toolchain
+// directory and its .extracted stamp file over FUSE.
+func TestFUSETSGo(t *testing.T) {
+	mnt := mountTestFUSE(t, newOfflineTestFS(t))
+
+	const hash = "1cd3bf1a6eaf559aa8c00e749289559c884cef09"
+	const wantExtracted = hash + "\n"
+	extractedPath := filepath.Join(mnt, "tsgo-linux-amd64", hash+".extracted")
+
+	fi, err := os.Stat(extractedPath)
+	if err != nil {
+		t.Fatalf("Stat(%q): %v", extractedPath, err)
+	}
+	if fi.Size() != int64(len(wantExtracted)) {
+		t.Errorf("Stat(%q).Size() = %d; want %d", extractedPath, fi.Size(), len(wantExtracted))
+	}
+	got, err := os.ReadFile(extractedPath)
+	if err != nil {
+		t.Fatalf("ReadFile(%q): %v", extractedPath, err)
+	}
+	if string(got) != wantExtracted {
+		t.Errorf("ReadFile(%q) = %q; want %q", extractedPath, got, wantExtracted)
+	}
+
+	readmePath := filepath.Join(mnt, "tsgo-linux-amd64", hash, "README")
+	fi, err = os.Stat(readmePath)
+	if err != nil {
+		t.Fatalf("Stat(%q): %v", readmePath, err)
+	}
+	if fi.Size() != 3 {
+		t.Errorf("Stat(%q).Size() = %d; want 3", readmePath, fi.Size())
+	}
+	got, err = os.ReadFile(readmePath)
+	if err != nil {
+		t.Fatalf("ReadFile(%q): %v", readmePath, err)
+	}
+	if len(got) != 3 {
+		t.Errorf("ReadFile(%q) len = %d; want 3", readmePath, len(got))
 	}
 }

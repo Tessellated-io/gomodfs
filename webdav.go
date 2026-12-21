@@ -15,9 +15,11 @@ import (
 	"net/http"
 	"os"
 	"path"
+	"strings"
 	"syscall"
 	"time"
 
+	"github.com/tailscale/gomodfs/internal/synthzip"
 	"github.com/tailscale/gomodfs/store"
 	"golang.org/x/net/webdav"
 )
@@ -98,13 +100,16 @@ func (d webdavFS) Stat(ctx context.Context, name string) (fi os.FileInfo, retErr
 	}
 	if ext := dp.CacheDownloadFileExt; ext != "" {
 		sp := d.fs.Stats.StartSpan("webdav.Stat-et-" + ext)
-		v, err := d.fs.getMetaFileByExt(ctx, dp.ModVersion, ext)
+		size, err := d.fs.getMetaFileSize(ctx, dp.ModVersion, ext)
 		sp.End(err)
 		if err != nil {
 			log.Printf("Failed to get %s file for %v: %v", dp.CacheDownloadFileExt, dp.ModVersion, err)
+			if errors.Is(err, synthzip.ErrTooLarge) {
+				return nil, os.ErrNotExist // see getZipArchive
+			}
 			return nil, syscall.EIO
 		}
-		return regFileInfo{name: name, size: int64(len(v))}, nil
+		return regFileInfo{name: name, size: size}, nil
 	}
 
 	if !dp.InZip {
@@ -183,6 +188,23 @@ func (d webdavFS) OpenFile(ctx context.Context, name string, flag int, perm os.F
 	}
 	if ext := dp.CacheDownloadFileExt; ext != "" {
 		sp := d.fs.Stats.StartSpan("webdav.OpenFile-ext-" + ext)
+		if ext == "zip" {
+			archive, err := d.fs.getZipArchive(ctx, dp.ModVersion)
+			sp.End(err)
+			if err != nil {
+				log.Printf("Failed to get zip archive for %v: %v", dp.ModVersion, err)
+				if errors.Is(err, synthzip.ErrTooLarge) {
+					return nil, os.ErrNotExist // see getZipArchive
+				}
+				return nil, syscall.EIO
+			}
+			return wdRegularFile{
+				ReadSeeker: io.NewSectionReader(archive, 0, archive.Size()),
+				Closer:     io.NopCloser(nil),
+				size:       archive.Size(),
+				path:       name,
+			}, nil
+		}
 		v, err := d.fs.getMetaFileByExt(ctx, dp.ModVersion, ext)
 		sp.End(err)
 		if err != nil {
@@ -194,7 +216,7 @@ func (d webdavFS) OpenFile(ctx context.Context, name string, flag int, perm os.F
 
 	if !dp.InZip {
 		d.fs.Stats.StartSpan("webdav.OpenFile-not-zip").End(nil)
-		return &emptyDir{fs: d.fs, baseName: base}, nil
+		return newOutsideZipDir(d.fs, name), nil
 	}
 
 	mh, err := d.fs.getZipRoot(ctx, dp.ModVersion)
@@ -309,13 +331,6 @@ func (wdDir) Patch([]webdav.Proppatch) ([]webdav.Propstat, error) {
 	return nil, webdav.ErrNotImplemented
 }
 
-var openSetFile = regFileInfo{
-	name:    ".vfs-openset-dir",
-	size:    0,
-	mode:    0444,
-	modTime: fakeStaticFileTime,
-}
-
 type regFileInfo struct {
 	name       string
 	size       int64
@@ -355,31 +370,56 @@ func (dirFileInfo) ModTime() time.Time { return fakeStaticFileTime }
 func (dirFileInfo) IsDir() bool        { return true }
 func (dirFileInfo) Sys() any           { return nil }
 
-type emptyDir struct {
+// outsideZipDir is a directory outside of any module's zip contents, such as
+// the root, "github.com", or "github.com/dblohm7". Any name can be looked up
+// within it, but its listing contains only the subdirectories known so far
+// (see [FS.knownSubdirs]).
+//
+// It's used by both the WebDAV and WinFsp frontends.
+type outsideZipDir struct {
 	fs *FS
 
+	path     string // slash-separated path from the root; "" for the root itself
 	baseName string
 	dummyFSPGoFileDir
 	webdav.File
 }
 
-func (ed *emptyDir) Stat() (os.FileInfo, error) {
-	return dirFileInfo{baseName: ed.baseName}, nil
+// newOutsideZipDir returns an outsideZipDir for name, a slash-separated path
+// that may have leading or trailing slashes.
+func newOutsideZipDir(fs *FS, name string) *outsideZipDir {
+	name = strings.Trim(name, "/")
+	baseName := path.Base(name)
+	if name == "" {
+		baseName = "/"
+	}
+	return &outsideZipDir{fs: fs, path: name, baseName: baseName}
 }
 
-func (ed *emptyDir) Close() error { return nil }
-
-func (ed *emptyDir) Readdir(count int) ([]fs.FileInfo, error) {
-	return nil, nil
+func (d *outsideZipDir) Stat() (os.FileInfo, error) {
+	return dirFileInfo{baseName: d.baseName}, nil
 }
 
-var _ webdav.DeadPropsHolder = (*emptyDir)(nil)
+func (d *outsideZipDir) Close() error { return nil }
 
-func (ed *emptyDir) DeadProps() (map[xml.Name]webdav.Property, error) {
+func (d *outsideZipDir) Readdir(count int) ([]fs.FileInfo, error) {
+	var fis []fs.FileInfo
+	if d.path == "" {
+		fis = append(fis, dirFileInfo{baseName: "cache"})
+	}
+	for _, name := range d.fs.knownSubdirs(d.path) {
+		fis = append(fis, dirFileInfo{baseName: name})
+	}
+	return fis, nil
+}
+
+var _ webdav.DeadPropsHolder = (*outsideZipDir)(nil)
+
+func (d *outsideZipDir) DeadProps() (map[xml.Name]webdav.Property, error) {
 	return staticDeadProps, nil
 }
 
-func (ed *emptyDir) Patch([]webdav.Proppatch) ([]webdav.Propstat, error) {
+func (d *outsideZipDir) Patch([]webdav.Proppatch) ([]webdav.Propstat, error) {
 	return nil, webdav.ErrNotImplemented
 }
 
@@ -392,7 +432,7 @@ func (dummyFSPGoFileDir) ReadAt(p []byte, off int64) (n int, err error) {
 	return 0, os.ErrInvalid
 }
 
-// For winfsp.go to use; emptyDir needs to implement winfsp/gofs.File.
+// For winfsp.go to use; outsideZipDir needs to implement winfsp/gofs.File.
 func (dummyFSPGoFileDir) Sync() error { return nil }
 
 func (dummyFSPGoFileDir) Truncate(int64) error { return os.ErrPermission }
