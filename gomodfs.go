@@ -733,8 +733,12 @@ func (fs *FS) getZipArchive(ctx context.Context, mv store.ModuleVersion) (*synth
 		return a, nil
 	}
 
+	// Preserve fuse context, if it exists, to the context for the singleflight request.
+	// This means singleflight will only have fuse context from a single job, but that's good enough for now
+	ctx = context.WithoutCancel(ctx)
+
 	ai, err, _ := fs.sf.Do("zip-archive:"+mv.Module+"@"+mv.Version, func() (any, error) {
-		a, err := fs.newZipArchive(context.Background(), mv)
+		a, err := fs.newZipArchive(ctx, mv)
 		if err != nil {
 			return nil, err
 		}
