@@ -797,7 +797,7 @@ func (fs *FS) getZipFileContents(ctx context.Context, mv store.ModuleVersion, mh
 	}
 
 	vi, err, _ := fs.sf.Do("zip-file:"+mv.Module+"@"+mv.Version+"/"+path, func() (any, error) {
-		v, err := fs.Store.GetFile(context.Background(), mh, path)
+		v, err := fs.Store.GetFile(ctx, mh, path)
 		if err != nil {
 			return nil, err
 		}
