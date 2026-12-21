@@ -119,19 +119,16 @@ func (n *moduleNameNode) Readdir(ctx context.Context) (fs.DirStream, syscall.Err
 		ents = append(ents, fuse.DirEntry{Name: name, Mode: fuse.S_IFDIR})
 	}
 
-	if len(n.paths) > 0 && slices.Contains(n.fs.DeniedPrefixNames, n.paths[len(n.paths)-1]) {
-		return syscall.ENOENT
-	}
 	return &dirStream{ents: ents}, 0
 }
 
-// 	func (n *moduleNameNode) Opendir(_ context.Context) syscall.Errno {
-// 	if len(n.paths) > 0 && slices.Contains(n.fs.DeniedPrefixNames, n.paths[len(n.paths)-1]) {
-// 		return syscall.ENOENT
-// 	}
+	func (n *moduleNameNode) Opendir(_ context.Context) syscall.Errno {
+	if len(n.paths) > 0 && slices.Contains(n.fs.DeniedPrefixNames, n.paths[len(n.paths)-1]) {
+		return syscall.ENOENT
+	}
 
-// 	return 0
-// }
+	return 0
+}
 
 func setLongTTL(out *fuse.EntryOut) {
 	out.AttrValid = 86400
