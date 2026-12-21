@@ -6,6 +6,7 @@ package synthzip
 import (
 	"archive/zip"
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -110,7 +111,7 @@ func TestPartialReads(t *testing.T) {
 // TestHeaderOnlyReads verifies that reads of header and central directory
 // bytes do not call the open function.
 func TestHeaderOnlyReads(t *testing.T) {
-	a, err := New([]File{{Name: "test.txt", Size: 7}}, func(name string) ([]byte, error) {
+	a, err := New([]File{{Name: "test.txt", Size: 7}}, func(ctx context.Context, name string) ([]byte, error) {
 		t.Errorf("open(%q) called", name)
 		return nil, fmt.Errorf("unexpected open")
 	})
@@ -209,7 +210,7 @@ func readFlags(t *testing.T, data []byte) uint16 {
 // TestShortFile checks that ReadAt returns an error when the open function
 // returns fewer bytes than the file size.
 func TestShortFile(t *testing.T) {
-	a, err := New([]File{{Name: "a.txt", Size: 5}}, func(string) ([]byte, error) {
+	a, err := New([]File{{Name: "a.txt", Size: 5}}, func(context.Context, string) ([]byte, error) {
 		return []byte("hel"), nil
 	})
 	if err != nil {
@@ -230,7 +231,7 @@ func newTestArchive(t *testing.T, contents map[string][]byte) *Archive {
 			Size: int64(len(data)),
 		})
 	}
-	a, err := New(files, func(name string) ([]byte, error) {
+	a, err := New(files, func(ctx context.Context, name string) ([]byte, error) {
 		return contents[name], nil
 	})
 	if err != nil {

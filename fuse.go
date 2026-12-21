@@ -469,7 +469,7 @@ func (f *zipFile) Read(ctx context.Context, h fs.FileHandle, dest []byte, off in
 		log.Printf("Failed to get zip archive for %v: %v", f.mv, err)
 		return nil, syscall.EIO
 	}
-	n, err := archive.ReadAt(dest, off)
+	n, err := archive.ReadAtWithContext(ctx, dest, off)
 	if err != nil && err != io.EOF {
 		log.Printf("zip ReadAt: %v", err)
 		return nil, syscall.EIO

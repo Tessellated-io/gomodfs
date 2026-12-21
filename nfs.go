@@ -610,7 +610,7 @@ func (n *NFSHandler) readZip(ctx context.Context, h handle, offset uint64, count
 	size := uint64(archive.Size())
 	offset = min(offset, size)
 	buf := make([]byte, min(uint64(count), 16<<20, size-offset))
-	nr, err := archive.ReadAt(buf, int64(offset))
+	nr, err := archive.ReadAtWithContext(ctx, buf, int64(offset))
 	if err != nil && err != io.EOF {
 		return nil, storeNFSError(err)
 	}
