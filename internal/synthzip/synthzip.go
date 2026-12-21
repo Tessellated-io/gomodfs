@@ -4,6 +4,7 @@
 package synthzip
 
 import (
+	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -61,7 +62,7 @@ type Archive struct {
 	cdOffset     int64
 	cdSize       int64
 	size         int64
-	open         func(name string) ([]byte, error)
+	open         func(ctx context.Context, name string) ([]byte, error)
 }
 
 // New creates a new [Archive] from the given file list. Files appear in the zip
@@ -70,7 +71,7 @@ type Archive struct {
 // function will not be called during construction. It will be passed the
 // provided file name from files when a read on the returned [Archive] requires
 // its contents, and must return all of them.
-func New(files []File, open func(name string) ([]byte, error)) (*Archive, error) {
+func New(files []File, open func(ctx context.Context, name string) ([]byte, error)) (*Archive, error) {
 	var (
 		off          int64
 		regions      []region
@@ -165,6 +166,10 @@ func (a *Archive) Size() int64 {
 // ReadAt reads len(p) bytes starting at byte offset off from the synthetic zip.
 // It will lazily read file contents if the range overlaps file data regions.
 func (a *Archive) ReadAt(p []byte, off int64) (int, error) {
+	return a.ReadAtWithContext(context.Background(), p, off)
+}
+
+func (a *Archive) ReadAtWithContext(ctx context.Context, p []byte, off int64) (int, error) {
 	if off < 0 {
 		return 0, fmt.Errorf("synthzip: negative offset %d", off)
 	}
@@ -212,7 +217,7 @@ func (a *Archive) ReadAt(p []byte, off int64) (int, error) {
 
 		case regionFileData:
 			f := a.files[r.index]
-			data, err := a.open(f.Name)
+			data, err := a.open(ctx, f.Name)
 			if err != nil {
 				return total, err
 			}

@@ -778,16 +778,16 @@ func (fs *FS) newZipArchive(ctx context.Context, mv store.ModuleVersion) (*synth
 		}
 	}
 
-	return synthzip.New(files, func(name string) ([]byte, error) {
+	return synthzip.New(files, func(ctx context.Context, name string) ([]byte, error) {
 		// Strip the module@version/ prefix to get the store path.
-		return fs.getZipFileContents(mv, mh, strings.TrimPrefix(name, prefix))
+		return fs.getZipFileContents(ctx, mv, mh, strings.TrimPrefix(name, prefix))
 	})
 }
 
 // getZipFileContents returns the contents of the file at path in module
 // version mv, for reads of the synthetic zip. It caches the contents in
 // fs.zipFiles, so that each chunk of a read does not get the file again.
-func (fs *FS) getZipFileContents(mv store.ModuleVersion, mh store.ModHandle, path string) ([]byte, error) {
+func (fs *FS) getZipFileContents(ctx context.Context, mv store.ModuleVersion, mh store.ModHandle, path string) ([]byte, error) {
 	k := pathContentsKey{mv, path}
 	fs.zipArchivesMu.Lock()
 	v, ok := fs.zipFiles.GetOk(k)
